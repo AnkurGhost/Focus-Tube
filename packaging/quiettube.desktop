@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=QuietTube
+Comment=Distraction-free native YouTube player
+Exec=quiettube
+TryExec=quiettube
+Icon=video-x-generic
+Terminal=false
+Type=Application
+Categories=AudioVideo;Player;GTK;
+StartupNotify=true
