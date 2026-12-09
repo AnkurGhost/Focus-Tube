@@ -53,6 +53,9 @@ public sealed class MpvPlayer : IDisposable
         AddArgument(startInfo, "--no-terminal");
         AddArgument(startInfo, $"--input-ipc-server={_socketPath}");
         AddArgument(startInfo, "--keep-open=yes");
+        AddArgument(startInfo, "--speed=1.0");
+        AddArgument(startInfo, "--volume=100");
+        AddArgument(startInfo, "--mute=no");
         AddArgument(startInfo, "--osc=no");
         AddArgument(startInfo, "--osd-level=0");
         AddArgument(startInfo, "--input-default-bindings=no");
@@ -112,6 +115,9 @@ public sealed class MpvPlayer : IDisposable
         await SendCommandAsync("observe_property", 4, "media-title");
         await SendCommandAsync("observe_property", 5, "track-list");
         await SendCommandAsync("observe_property", 6, "core-idle");
+        await SendCommandAsync("observe_property", 7, "speed");
+        await SendCommandAsync("observe_property", 8, "volume");
+        await SendCommandAsync("observe_property", 9, "mute");
     }
 
     public Task LoadAsync(string normalizedUrl) =>
@@ -131,6 +137,33 @@ public sealed class MpvPlayer : IDisposable
 
     public Task SelectAutoQualityAsync() =>
         SendCommandAsync("set_property", "vid", "auto");
+
+    /// <summary>
+    /// Changes playback rate without reloading the current media. mpv applies
+    /// this to the existing playback session, so the current timestamp is kept.
+    /// </summary>
+    public Task SetSpeedAsync(double speed)
+    {
+        if (!double.IsFinite(speed) || speed < 0.25 || speed > 3.0)
+            throw new ArgumentOutOfRangeException(nameof(speed), "Playback speed must be between 0.25× and 3×.");
+
+        return SendCommandAsync("set_property", "speed", speed);
+    }
+
+    /// <summary>
+    /// Sets the playback volume in mpv's normal 0–100 percent range.
+    /// This changes the current audio level without reloading the video.
+    /// </summary>
+    public Task SetVolumeAsync(double volume)
+    {
+        if (!double.IsFinite(volume) || volume < 0 || volume > 100)
+            throw new ArgumentOutOfRangeException(nameof(volume), "Volume must be between 0 and 100 percent.");
+
+        return SendCommandAsync("set_property", "volume", volume);
+    }
+
+    public Task SetMuteAsync(bool muted) =>
+        SendCommandAsync("set_property", "mute", muted);
 
     private async Task SendCommandAsync(params object[] command)
     {

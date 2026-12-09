@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Gtk;
@@ -18,6 +19,10 @@ public sealed class MainWindow : Gtk.Window
     private readonly Scale _seekBar;
     private readonly Button _pauseButton;
     private readonly ComboBoxText _qualityBox;
+    private readonly ComboBoxText _speedBox;
+    private readonly Scale _volumeScale;
+    private readonly Label _volumeValueLabel;
+    private readonly Button _muteButton;
     private readonly Button _fullscreenButton;
     private readonly EventBox _videoHost;
 
@@ -28,9 +33,26 @@ public sealed class MainWindow : Gtk.Window
     private bool _isUpdatingSeekBar;
     private bool _isDraggingSeekBar;
     private bool _isRebuildingQualityBox;
+    private bool _isUpdatingSpeedBox;
+    private bool _isUpdatingVolume;
+    private bool _isMuted;
     private double _durationSeconds;
     private string _trackSignature = string.Empty;
     private string _selectedQuality = "Auto";
+
+    private static readonly (double Value, string Label)[] PlaybackSpeeds =
+    {
+        (0.25, "0.25×"),
+        (0.50, "0.5×"),
+        (0.75, "0.75×"),
+        (1.00, "1×"),
+        (1.25, "1.25×"),
+        (1.50, "1.5×"),
+        (1.75, "1.75×"),
+        (2.00, "2×"),
+        (2.50, "2.5×"),
+        (3.00, "3×")
+    };
 
     public MainWindow() : base("QuietTube")
     {
@@ -90,6 +112,7 @@ public sealed class MainWindow : Gtk.Window
             VisibleWindow = true,
             Hexpand = true,
             Vexpand = true,
+            CanFocus = true,
             Name = "VideoHost"
         };
         // EventBox provides its own native X11 window. mpv attaches a child
@@ -146,6 +169,20 @@ public sealed class MainWindow : Gtk.Window
         _qualityBox.Active = 0;
         _qualityBox.Changed += async (_, _) => await OnQualityChangedAsync();
 
+        var speedLabel = new Label("Speed")
+        {
+            Xalign = 1
+        };
+        _speedBox = new ComboBoxText
+        {
+            Sensitive = false,
+            Name = "SpeedBox"
+        };
+        foreach (var speed in PlaybackSpeeds)
+            _speedBox.AppendText(speed.Label);
+        _speedBox.Active = Array.FindIndex(PlaybackSpeeds, item => Math.Abs(item.Value - 1.0) < 0.001);
+        _speedBox.Changed += async (_, _) => await OnSpeedChangedAsync();
+
         _fullscreenButton = new Button("Fullscreen");
         _fullscreenButton.Clicked += (_, _) => ToggleFullscreen();
 
@@ -154,8 +191,51 @@ public sealed class MainWindow : Gtk.Window
         playbackRow.PackStart(_seekBar, true, true, 0);
         playbackRow.PackStart(_durationLabel, false, false, 0);
         playbackRow.PackStart(_qualityBox, false, false, 0);
+        playbackRow.PackStart(speedLabel, false, false, 0);
+        playbackRow.PackStart(_speedBox, false, false, 0);
         playbackRow.PackStart(_fullscreenButton, false, false, 0);
         root.PackStart(playbackRow, false, false, 0);
+
+        // Keep volume on its own row so the seek bar and quality/speed controls
+        // remain usable in a moderately sized window.
+        var volumeRow = new Box(Orientation.Horizontal, 10)
+        {
+            Name = "VolumeControls"
+        };
+        var volumeLabel = new Label("Volume")
+        {
+            Xalign = 0
+        };
+        _volumeScale = new Scale(Orientation.Horizontal, 0, 100, 1)
+        {
+            DrawValue = false,
+            Value = 100,
+            Sensitive = false,
+            Hexpand = true,
+            WidthRequest = 180,
+            CanFocus = true,
+            Name = "VolumeScale",
+            TooltipText = "Set volume from 0% to 100%"
+        };
+        _volumeScale.ValueChanged += async (_, _) => await OnVolumeChangedAsync();
+
+        _volumeValueLabel = new Label("100%")
+        {
+            WidthChars = 5,
+            Xalign = 1
+        };
+        _muteButton = new Button("Mute")
+        {
+            Sensitive = false,
+            Name = "MuteButton"
+        };
+        _muteButton.Clicked += async (_, _) => await ToggleMuteAsync();
+
+        volumeRow.PackStart(volumeLabel, false, false, 0);
+        volumeRow.PackStart(_volumeScale, true, true, 0);
+        volumeRow.PackStart(_volumeValueLabel, false, false, 0);
+        volumeRow.PackStart(_muteButton, false, false, 0);
+        root.PackStart(volumeRow, false, false, 0);
 
         _statusLabel = new Label("Ready. No feed, homepage, or recommendations.")
         {
@@ -189,6 +269,9 @@ public sealed class MainWindow : Gtk.Window
                 throw new InvalidOperationException("Could not obtain the X11 window ID for the video area.");
 
             await _player.StartAsync(windowId);
+            _speedBox.Sensitive = true;
+            _volumeScale.Sensitive = true;
+            _muteButton.Sensitive = true;
             SetStatus("Ready. Paste a YouTube URL and press Play.");
         }
         catch (Exception ex)
@@ -272,6 +355,71 @@ public sealed class MainWindow : Gtk.Window
         catch (Exception ex)
         {
             SetStatus($"Seeking failed: {ex.Message}");
+        }
+    }
+
+    private async Task OnSpeedChangedAsync()
+    {
+        if (_isUpdatingSpeedBox)
+            return;
+
+        var selected = _speedBox.ActiveText;
+        if (string.IsNullOrWhiteSpace(selected))
+            return;
+
+        var numericValue = selected.Replace("×", string.Empty, StringComparison.Ordinal).Trim();
+        if (!double.TryParse(numericValue, NumberStyles.Float, CultureInfo.InvariantCulture, out var speed))
+            return;
+
+        try
+        {
+            await _player.SetSpeedAsync(speed);
+            var label = PlaybackSpeeds.First(item => Math.Abs(item.Value - speed) < 0.001).Label;
+            SetStatus(_isLoaded
+                ? $"Playback speed: {label}"
+                : $"Playback speed set to {label}. It will apply when a video plays.");
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Could not change playback speed: {ex.Message}");
+        }
+    }
+
+    private async Task OnVolumeChangedAsync()
+    {
+        if (_isUpdatingVolume || !_player.IsReady)
+            return;
+
+        var volume = Math.Clamp(_volumeScale.Value, 0, 100);
+        _volumeValueLabel.Text = $"{Math.Round(volume):0}%";
+
+        try
+        {
+            await _player.SetVolumeAsync(volume);
+            // Moving the slider to an audible level exits mute, matching the
+            // behavior users expect from desktop media players.
+            if (_isMuted && volume > 0)
+                await _player.SetMuteAsync(false);
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Could not change volume: {ex.Message}");
+        }
+    }
+
+    private async Task ToggleMuteAsync()
+    {
+        if (!_player.IsReady)
+            return;
+
+        try
+        {
+            await _player.SetMuteAsync(!_isMuted);
+            SetStatus(_isMuted ? "Audio unmuted." : "Audio muted.");
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Could not change mute state: {ex.Message}");
         }
     }
 
@@ -364,10 +512,52 @@ public sealed class MainWindow : Gtk.Window
                 case "track-list":
                     UpdateVideoTracks(value);
                     break;
+
+                case "speed":
+                    if (TryReadDouble(value, out var speed))
+                        UpdateSpeedSelection(speed);
+                    break;
+
+                case "volume":
+                    if (TryReadDouble(value, out var volume))
+                        UpdateVolumeSelection(volume);
+                    break;
+
+                case "mute":
+                    if (value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        UpdateMuteSelection(value.GetBoolean());
+                    break;
             }
 
             return false;
         });
+    }
+
+    private void UpdateVolumeSelection(double volume)
+    {
+        var safeVolume = Math.Clamp(volume, 0, 100);
+        _isUpdatingVolume = true;
+        _volumeScale.Value = safeVolume;
+        _volumeValueLabel.Text = $"{Math.Round(safeVolume):0}%";
+        _isUpdatingVolume = false;
+    }
+
+    private void UpdateMuteSelection(bool muted)
+    {
+        _isMuted = muted;
+        _muteButton.Label = muted ? "Unmute" : "Mute";
+    }
+
+    private void UpdateSpeedSelection(double speed)
+    {
+        var index = Array.FindIndex(PlaybackSpeeds,
+            item => Math.Abs(item.Value - speed) < 0.001);
+        if (index < 0)
+            return;
+
+        _isUpdatingSpeedBox = true;
+        _speedBox.Active = index;
+        _isUpdatingSpeedBox = false;
     }
 
     private void OnPlayerFileLoaded()
@@ -378,7 +568,8 @@ public sealed class MainWindow : Gtk.Window
             _pauseButton.Sensitive = true;
             _seekBar.Sensitive = true;
             _qualityBox.Sensitive = true;
-            SetStatus("Playing. Select a quality or seek using the timeline.");
+            _videoHost.GrabFocus();
+            SetStatus("Playing. Use Space, arrow keys, or the playback controls.");
             return false;
         });
     }
@@ -475,6 +666,7 @@ public sealed class MainWindow : Gtk.Window
     {
         var key = args.Event.Key;
 
+        // Fullscreen shortcuts work even while the URL field is focused.
         if (key == Gdk.Key.Escape && _isFullscreen)
         {
             ToggleFullscreen();
@@ -489,14 +681,88 @@ public sealed class MainWindow : Gtk.Window
             return;
         }
 
-        if (key == Gdk.Key.space && !_urlEntry.HasFocus && _isLoaded)
-        {
-            _ = TogglePauseAsync();
-            args.RetVal = true;
+        // Do not steal Space or arrow keys while the user is editing a URL.
+        if (_urlEntry.HasFocus)
             return;
-        }
 
-        return;
+        switch (key)
+        {
+            case Gdk.Key.space:
+                if (_isLoaded)
+                {
+                    _ = TogglePauseAsync();
+                    args.RetVal = true;
+                }
+                return;
+
+            case Gdk.Key.Up:
+                _ = AdjustVolumeAsync(5);
+                args.RetVal = true;
+                return;
+
+            case Gdk.Key.Down:
+                _ = AdjustVolumeAsync(-5);
+                args.RetVal = true;
+                return;
+
+            case Gdk.Key.Right:
+                if (_isLoaded)
+                {
+                    _ = SeekRelativeAsync(5);
+                    args.RetVal = true;
+                }
+                return;
+
+            case Gdk.Key.Left:
+                if (_isLoaded)
+                {
+                    _ = SeekRelativeAsync(-5);
+                    args.RetVal = true;
+                }
+                return;
+        }
+    }
+
+    private async Task AdjustVolumeAsync(double change)
+    {
+        if (!_player.IsReady)
+            return;
+
+        var volume = Math.Clamp(_volumeScale.Value + change, 0, 100);
+        _isUpdatingVolume = true;
+        _volumeScale.Value = volume;
+        _volumeValueLabel.Text = $"{Math.Round(volume):0}%";
+        _isUpdatingVolume = false;
+
+        try
+        {
+            await _player.SetVolumeAsync(volume);
+            if (_isMuted && volume > 0)
+                await _player.SetMuteAsync(false);
+
+            SetStatus($"Volume: {Math.Round(volume):0}%");
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Could not change volume: {ex.Message}");
+        }
+    }
+
+    private async Task SeekRelativeAsync(double changeSeconds)
+    {
+        if (!_isLoaded || _durationSeconds <= 0)
+            return;
+
+        // Update the local position immediately so repeated key presses build
+        // on the last requested position, even before mpv reports time-pos.
+        var target = Math.Clamp(_seekBar.Value + changeSeconds, 0, _durationSeconds);
+        _isUpdatingSeekBar = true;
+        _seekBar.Value = target;
+        _isUpdatingSeekBar = false;
+        _currentTimeLabel.Text = FormatTime(target);
+
+        await SeekToAsync(target);
+        SetStatus(changeSeconds > 0 ? "Forward 5 seconds." : "Backward 5 seconds.");
     }
 
     private void ToggleFullscreen()
